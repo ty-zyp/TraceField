@@ -1,12 +1,12 @@
 import {
   Box3, BufferAttribute, BufferGeometry, Color, DirectionalLight, GridHelper, Group,
   HemisphereLight, LineBasicMaterial, LineSegments, Matrix4, Mesh, MeshBasicMaterial, OrthographicCamera,
-  GLSL3, Points, Scene, ShaderMaterial, SphereGeometry, Texture, Vector3, WebGLRenderer, WebGLRenderTarget,
+  GLSL3, Points, PointsMaterial, Scene, ShaderMaterial, SphereGeometry, Texture, Vector3, WebGLRenderer, WebGLRenderTarget,
   type Material, type Object3D,
 } from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { engraving, layerChange, pulse, rapid, type PathData, type XYZ } from '../../shared/gcode'
-import { pointColorGLSL, pointSliceGLSL, pointSliceUniforms, pointUniforms, updatePointUniforms, type PointAppearance, type PointHeight } from './pointAppearance'
+import { defaultPointSize, pointCircleGLSL, pointColorGLSL, pointSliceGLSL, pointSliceUniforms, pointUniforms, updatePointUniforms, type PointAppearance, type PointHeight } from './pointAppearance'
 
 export type ViewMode = 'top' | 'orbit'
 export interface ViewOrientation {
@@ -75,6 +75,7 @@ export class Viewport {
   private readonly scene = new Scene()
   private readonly camera = new OrthographicCamera(-1, 1, 1, -1, 0.001, 100_000)
   private readonly renderer: WebGLRenderer
+  private readonly antialias: boolean
   private readonly controls: OrbitControls
   private readonly observer: ResizeObserver
   private content: Object3D | null = null
@@ -84,6 +85,8 @@ export class Viewport {
   private mode: ViewMode = 'top'
   private pathLines: LineSegments<BufferGeometry, ShaderMaterial> | null = null
   private pathPoints: Points<BufferGeometry, ShaderMaterial> | null = null
+  private readonly pointSize = { value: defaultPointSize }
+  private readonly pointPixelSize = { value: defaultPointSize }
   private pathPointUniforms = pointUniforms()
   private slice = pointSliceUniforms()
   private hasCursor = false
@@ -98,6 +101,7 @@ export class Viewport {
     this.scene.background = new Color('#101922')
     this.scene.add(this.inspection)
     this.renderer = createRenderer()
+    this.antialias = this.renderer.getContext().getContextAttributes()?.antialias ?? false
     this.renderer.domElement.addEventListener('webglcontextlost', this.contextLost)
     this.renderer.domElement.addEventListener('webglcontextrestored', this.contextRestored)
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
@@ -239,6 +243,7 @@ export class Viewport {
 
   showReference(root: Object3D, visible: boolean, opacity: number) {
     this.clearReference()
+    this.preparePointMaterials(root)
     this.reference = new Group()
     // The reference shares the G-code display convention while keeping its source coordinates.
     this.reference.scale.y = -1
@@ -261,6 +266,7 @@ export class Viewport {
       const transparent = original.transparent || opacity < 1
       if (material.transparent !== transparent) material.needsUpdate = true
       material.transparent = transparent
+      if (material instanceof PointsMaterial) material.alphaToCoverage = this.antialias && !transparent
       material.opacity = original.opacity * opacity
       material.depthWrite = opacity === 1 && original.depthWrite
     }
@@ -289,6 +295,7 @@ export class Viewport {
   }
 
   showModel(root: Object3D, slice: ReturnType<typeof pointSliceUniforms>) {
+    this.preparePointMaterials(root)
     const bounds = new Box3().setFromObject(root)
     this.show(root, 'orbit', bounds, bounds.min.z)
     this.slice = slice
@@ -299,23 +306,26 @@ export class Viewport {
       if (!count) return
       const material = new ShaderMaterial({
         glslVersion: GLSL3,
-        uniforms: { firstPoint: { value: start + 1 }, ...slice },
+        uniforms: { firstPoint: { value: start + 1 }, pointSize: this.pointSize, ...slice },
         vertexShader: `
           ${pointSliceGLSL}
           uniform int firstPoint;
+          uniform float pointSize;
           flat out int entry;
           flat out float sliceClipped;
           void main() {
             entry = gl_VertexID + firstPoint;
             sliceClipped = outsidePointSlice((modelMatrix * vec4(position, 1.0)).z);
-            gl_PointSize = 3.0;
+            gl_PointSize = max(3.0, pointSize);
             gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
           }`,
         fragmentShader: `
+          ${pointCircleGLSL}
           flat in int entry;
           flat in float sliceClipped;
           out vec4 pickColor;
           void main() {
+            if (pointRadius() > 0.5) discard;
             if (sliceClipped > 0.5) discard;
             pickColor = vec4(float(entry & 255), float((entry >> 8) & 255), float((entry >> 16) & 255), 255.0) / 255.0;
           }`,
@@ -326,6 +336,19 @@ export class Viewport {
       this.pickScene.add(proxy)
       this.modelPickRanges.push({ start, end: start + count, object })
       start += count
+    })
+  }
+
+  private preparePointMaterials(root: Object3D) {
+    root.traverse((object) => {
+      if (!(object instanceof Points)) return
+      for (const material of Array.isArray(object.material) ? object.material : [object.material]) {
+        if (!(material instanceof PointsMaterial)) continue
+        // Keep opaque point depth with MSAA; blend the feathered edge on fallback contexts.
+        material.alphaToCoverage = this.antialias && !material.transparent
+        if (!this.antialias) material.transparent = true
+        material.needsUpdate = true
+      }
     })
   }
 
@@ -388,17 +411,21 @@ export class Viewport {
     this.pathPointUniforms = pointUniforms(height ?? undefined)
     this.slice = pointSliceUniforms()
     const material = new ShaderMaterial({
-      uniforms: { cursor: { value: -1 }, hideTravel: { value: false }, grayscale: { value: false }, ...this.pathPointUniforms, ...this.slice },
+      alphaToCoverage: this.antialias,
+      transparent: !this.antialias,
+      uniforms: { cursor: { value: -1 }, hideTravel: { value: false }, grayscale: { value: false }, pointSize: this.pointPixelSize, ...this.pathPointUniforms, ...this.slice },
       vertexShader: `
         ${pointColorGLSL}
         ${pointSliceGLSL}
         uniform bool grayscale;
+        uniform float pointSize;
         attribute float segmentStyle;
         attribute float strength;
         attribute float route;
         varying vec3 lineTint;
         varying float lineRoute;
         varying float lineMoving;
+        varying float isPoint;
         varying float sliceClipped;
         void main() {
           if (segmentStyle < 0.5) {
@@ -414,22 +441,27 @@ export class Viewport {
           }
           lineRoute = route;
           lineMoving = segmentStyle < 1.5 ? 1.0 : 0.0;
+          isPoint = segmentStyle > 2.5 ? 1.0 : 0.0;
           sliceClipped = segmentStyle > 2.5 ? outsidePointSlice(position.z) : 0.0;
-          gl_PointSize = 2.0;
+          gl_PointSize = pointSize;
           gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
         }`,
       fragmentShader: `
+        ${pointCircleGLSL}
         uniform float cursor;
         uniform bool hideTravel;
         varying vec3 lineTint;
         varying float lineRoute;
         varying float lineMoving;
+        varying float isPoint;
         varying float sliceClipped;
         void main() {
+          float coverage = 1.0;
+          if (isPoint > 0.5) coverage = pointCoverage();
           if (sliceClipped > 0.5) discard;
           if (hideTravel && lineMoving > 0.5) discard;
           if (cursor >= 0.0 && lineRoute > cursor) discard;
-          gl_FragColor = vec4(lineTint, 1.0);
+          gl_FragColor = vec4(lineTint, coverage);
         }`,
     })
     if (lineIndices) geometry.setIndex(new BufferAttribute(lineIndices, 1))
@@ -447,9 +479,10 @@ export class Viewport {
     }
     this.pickMaterial = new ShaderMaterial({
       glslVersion: GLSL3,
-      uniforms: { cursor: material.uniforms.cursor, hideTravel: material.uniforms.hideTravel, ...this.slice },
+      uniforms: { cursor: material.uniforms.cursor, hideTravel: material.uniforms.hideTravel, pointSize: this.pointSize, ...this.slice },
       vertexShader: `
         ${pointSliceGLSL}
+        uniform float pointSize;
         in float route;
         in float segmentStyle;
         flat out int entry;
@@ -461,10 +494,11 @@ export class Viewport {
           style = segmentStyle;
           sliceClipped = segmentStyle > 2.5 ? outsidePointSlice(position.z) : 0.0;
           distanceAlongPath = route;
-          gl_PointSize = 2.0;
+          gl_PointSize = pointSize;
           gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
         }`,
       fragmentShader: `
+        ${pointCircleGLSL}
         uniform float cursor;
         uniform bool hideTravel;
         flat in int entry;
@@ -473,6 +507,7 @@ export class Viewport {
         in float distanceAlongPath;
         out vec4 pickColor;
         void main() {
+          if (style > 2.5 && pointRadius() > 0.5) discard;
           if (sliceClipped > 0.5) discard;
           if ((hideTravel && style < 1.5) || (cursor >= 0.0 && distanceAlongPath > cursor)) discard;
           pickColor = vec4(float(entry & 255), float((entry >> 8) & 255), float((entry >> 16) & 255), 255.0) / 255.0;
@@ -617,6 +652,13 @@ export class Viewport {
 
   setPointAppearance(mode: PointAppearance, color: string) {
     updatePointUniforms(this.pathPointUniforms, mode, color)
+    this.render()
+  }
+
+  setPointSize(size: number) {
+    this.pointSize.value = size
+    // Display shaders use device pixels; the picking target uses CSS pixels.
+    this.pointPixelSize.value = size * this.renderer.getPixelRatio()
     this.render()
   }
 

@@ -15,7 +15,7 @@ import GcodeWorker from './gcode.worker?worker&inline'
 import { disposeObject, Viewport, type ViewMode, type ViewOrientation } from './viewport'
 import ViewCube from './ViewCube.vue'
 import { loadModel, setPointSize } from './models'
-import type { PointAppearance, PointHeight } from './pointAppearance'
+import { defaultPointSize, type PointAppearance, type PointHeight } from './pointAppearance'
 
 const host = ref<HTMLElement>()
 const sourcePane = ref<HTMLElement>()
@@ -59,7 +59,7 @@ const speed = ref(1)
 const playing = ref(false)
 const hideTravel = ref(false)
 const grayscale = ref(false)
-const pointSize = ref(2)
+const pointSize = ref(defaultPointSize)
 const pointAppearance = ref<PointAppearance>('original')
 const pointColor = ref('#e5b85c')
 const pathPointHeight = shallowRef<PointHeight | null>(null)
@@ -465,8 +465,8 @@ async function open(file: File | DiskFile, asPoints = false, remember = false) {
       modelFile = loaded.meshes && !loaded.points || asPoints ? modelSource : undefined
       vertexView.value = asPoints
       mode.value = 'orbit'
-      setPointSize(loaded.root, pointSize.value)
       viewport.showModel(loaded.root, loaded.slice)
+      updatePointSize()
       updatePointAppearance()
     }
   } catch (failure) {
@@ -489,6 +489,7 @@ function showParsedPath(data: PathData, keepReference = false) {
   viewport?.setPathVisible(pathVisible.value)
   viewport?.setHideTravel(hideTravel.value)
   viewport?.setGrayscale(grayscale.value)
+  updatePointSize()
   updatePointAppearance()
   viewport?.setCursor(position.value ?? null, null)
 }
@@ -643,9 +644,10 @@ function drop(event: DragEvent) {
   if (file) void open(file, false, true)
 }
 
-function updatePointSize() {
+function updatePointSize(size = pointSize.value) {
+  pointSize.value = size
   if (model.value) setPointSize(model.value.root, pointSize.value)
-  viewport?.refresh()
+  viewport?.setPointSize(pointSize.value)
 }
 
 function updatePointAppearance() {
@@ -806,6 +808,14 @@ onBeforeUnmount(() => {
             <div>{{ hoveredKind === pulse ? '点位' : '终点' }} {{ ['X', 'Y', 'Z'].map((axis, index) => axis + ' ' + path!.positions[hoveredPath!.index * 6 + 3 + index].toFixed(3)).join('  ') }}</div>
           </div>
           <div v-if="pointHeight || model?.meshes" class="point-appearance">
+            <div v-if="pointHeight" class="point-size-controls">
+              <label title="按屏幕像素调整圆点直径，不改变点坐标">
+                点大小
+                <input v-model.number="pointSize" aria-label="点大小" type="range" min="1" max="12" step="1" :aria-valuetext="pointSize + ' 像素'" @input="updatePointSize()" />
+                <output>{{ pointSize }} px</output>
+              </label>
+              <button type="button" :disabled="pointSize === defaultPointSize" aria-label="恢复默认点大小" :title="'恢复为 ' + defaultPointSize + ' px'" @click="updatePointSize(defaultPointSize)">恢复默认</button>
+            </div>
             <label>
               点云着色
               <select v-model="pointAppearance" :disabled="!pointHeight" @change="updatePointAppearance">
@@ -879,7 +889,6 @@ onBeforeUnmount(() => {
         <footer v-if="model" class="model-footer">
           <span v-if="model.meshes">{{ model.meshes.toLocaleString() }} 个网格</span>
           <span v-if="model.points">{{ model.points.toLocaleString() }} 个点</span>
-          <label v-if="model.points">点大小 <input v-model.number="pointSize" aria-label="点大小" type="range" min="1" max="12" step="1" @input="updatePointSize" /> {{ pointSize }} px</label>
         </footer>
       </section>
     </main>

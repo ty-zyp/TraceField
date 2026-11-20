@@ -4,7 +4,7 @@ import { OBJLoader } from 'three/addons/loaders/OBJLoader.js'
 import { PCDLoader } from 'three/addons/loaders/PCDLoader.js'
 import { PLYLoader } from 'three/addons/loaders/PLYLoader.js'
 import { disposeObject } from './viewport'
-import { pointColorGLSL, pointSliceGLSL, pointSliceUniforms, pointUniforms, updatePointUniforms, type PointAppearance, type PointHeight } from './pointAppearance'
+import { pointCircleGLSL, pointColorGLSL, pointSliceGLSL, pointSliceUniforms, pointUniforms, updatePointUniforms, type PointAppearance, type PointHeight } from './pointAppearance'
 
 export async function loadModel(file: File, extension: string, asPoints = false) {
   let root = new Group()
@@ -101,8 +101,9 @@ export async function loadModel(file: File, extension: string, asPoints = false)
             sliceClipped = outsidePointSlice(pointZ);
             if (pointAppearance != 0) pointTint = previewPointColor(pointZ);
             #include <project_vertex>`)
-        shader.fragmentShader = `uniform int pointAppearance;\nvarying vec3 pointTint;\nvarying float sliceClipped;\n${shader.fragmentShader}`
+        shader.fragmentShader = `${pointCircleGLSL}\nuniform int pointAppearance;\nvarying vec3 pointTint;\nvarying float sliceClipped;\n${shader.fragmentShader}`
           .replace('#include <color_fragment>', `
+            diffuseColor.a *= pointCoverage();
             if (sliceClipped > 0.5) discard;
             #include <color_fragment>
             if (pointAppearance != 0) diffuseColor.rgb = sRGBTransferEOTF(vec4(pointTint, 1.0)).rgb;`)

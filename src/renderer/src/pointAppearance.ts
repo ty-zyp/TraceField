@@ -2,6 +2,21 @@ import { Color, Vector2 } from 'three'
 
 export type PointAppearance = 'original' | 'white' | 'solid' | 'height'
 export type PointHeight = [min: number, max: number]
+export const defaultPointSize = 2
+
+// Used by display and picking so both passes agree on the circular boundary.
+export const pointCircleGLSL = `
+  float pointRadius() {
+    return length(gl_PointCoord - vec2(0.5));
+  }
+
+  float pointCoverage() {
+    float radius = pointRadius();
+    float feather = max(fwidth(radius), 0.0001);
+    if (radius > 0.5) discard;
+    return 1.0 - smoothstep(max(0.0, 0.5 - feather), 0.5, radius);
+  }
+`
 
 export function pointSliceUniforms() {
   return { pointSlice: { value: new Vector2(1, 0) } }

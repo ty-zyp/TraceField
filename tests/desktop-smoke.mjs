@@ -67,6 +67,8 @@ const files = {
   'mixed.obj': 'o mesh\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\no cloud\np 1 2 3\n',
   'mesh.ply': 'ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n',
   'points.ply': 'ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nend_header\n0 0 0\n1 0 0\n',
+  'sparse.ply': 'ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nend_header\n-10 0 0\n0 0 5\n10 0 10\n',
+  'points.gcode': 'G90\nG21\nG25X-10Y0Z0S500\nG25X0Y0Z5\nG25X10Y0Z10\nM2',
   'million.pcd': cloudFixture(),
   'frequency.gcode': 'G90\nG21\nM4 S800\nG0 F3000 Q40 S800\nG0X24.03Y12.9\nG1X40.8Y12.9F3000S800Q40\nG1X40.8Y26.97\nG1X24.03Y26.97\nG1X24.03Y12.9\nM5\nM2',
 }
@@ -74,7 +76,10 @@ await Promise.all(Object.entries(files).map(([name, data]) => writeFile(join(dir
 
 const exe = resolve(process.argv[2] ?? 'release/win-unpacked/TraceField.exe')
 const appArgs = process.argv[3] ? [resolve(process.argv[3])] : []
-const child = spawn(exe, [...appArgs, `--remote-debugging-port=${port}`, `--user-data-dir=${join(dir, 'profile')}`], { windowsHide: true, stdio: 'ignore' })
+// Keep animation-frame assertions running when another window covers the test app.
+const child = spawn(exe, [...appArgs, '--disable-background-timer-throttling', '--disable-renderer-backgrounding',
+  '--disable-backgrounding-occluded-windows', '--disable-features=CalculateNativeWinOcclusion',
+  `--remote-debugging-port=${port}`, `--user-data-dir=${join(dir, 'profile')}`], { windowsHide: true, stdio: 'ignore' })
 let socket
 let launchError
 child.once('error', error => { launchError = error })
@@ -139,7 +144,9 @@ try {
   }
 
   async function evaluate(expression) {
-    const response = await cdp('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+    const response = await cdp('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }).catch(error => {
+      throw new Error(`${error.message}: ${expression.slice(0, 180)}`, { cause: error })
+    })
     if (response.exceptionDetails) throw new Error(response.exceptionDetails.exception?.description ?? response.exceptionDetails.text)
     return response.result.value
   }
@@ -164,6 +171,7 @@ try {
   }
 
   await openFile(join(dir, 'frequency.gcode'), '.playback input[type=range]:enabled')
+  assert.equal(await evaluate('!!document.querySelector("[aria-label=点大小]")'), false)
   await evaluate(`(() => { const range = document.querySelector('.playback input[type=range]'); range.value = range.max; range.dispatchEvent(new Event('input')); })()`)
   assert.match(await evaluate('document.querySelector(".coordinates").textContent'), /24\.030.*12\.900/)
   await writeFile(join(dir, 'frequency.gcode'), 'G90\nG1X77Y88\nM2')
@@ -233,17 +241,108 @@ try {
   await evaluate('Array.from(document.querySelectorAll(".reference-panel button")).find(button => button.textContent.includes("返回概览")).click()')
   assert.equal(await evaluate('document.querySelector(".play-button").disabled'), true)
 
+  async function resizePoints(size) {
+    await evaluate(`(() => { const input = document.querySelector('[aria-label="点大小"]'); input.value = '${size}'; input.dispatchEvent(new Event('input')); })()`)
+    await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))')
+  }
+
+  async function centerSnapshot() {
+    await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))')
+    const clip = await evaluate('(() => { const b = document.querySelector("canvas").getBoundingClientRect(); return { x: b.x + b.width / 2 - 20, y: b.y + b.height / 2 - 20, width: 40, height: 40, scale: 1 }; })()')
+    return (await cdp('Page.captureScreenshot', { format: 'png', clip })).data
+  }
+
+  async function pointPixels(png) {
+    return evaluate(`(async () => {
+      const bytes = Uint8Array.from(atob(${JSON.stringify(png)}), c => c.charCodeAt(0));
+      const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+      const context = canvas.getContext('2d');
+      context.drawImage(bitmap, 0, 0);
+      const sample = (x, y) => Array.from(context.getImageData(
+        Math.floor((20 + x) * bitmap.width / 40), Math.floor((20 + y) * bitmap.height / 40), 1, 1
+      ).data).slice(0, 3);
+      const pixels = { center: sample(0, 0), edge: sample(4, 0), corners: [sample(-5, -5), sample(5, -5), sample(-5, 5), sample(5, 5)] };
+      bitmap.close();
+      return pixels;
+    })()`)
+  }
+
+  for (const name of ['points.gcode', 'sparse.ply']) {
+    await openFile(join(dir, name), '.point-size-controls')
+    await evaluate('document.querySelectorAll(".view-tools button")[0].click()')
+    // Put the playback cursor at the last point, away from the center pixel probe.
+    if (name.endsWith('.gcode')) {
+      await evaluate(`(() => { const range = document.querySelector('.playback input[type=range]'); range.value = range.max; range.dispatchEvent(new Event('input')); })()`)
+    }
+    await resizePoints(1)
+    const small = await centerSnapshot()
+    await resizePoints(12)
+    assert.notEqual(await centerSnapshot(), small, `${name}: changing size must update the rendered points`)
+    for (const mode of ['white', 'solid', 'height', 'original']) {
+      await evaluate(`(() => { const select = document.querySelector('.point-appearance select'); select.value = '${mode}'; select.dispatchEvent(new Event('change')); })()`)
+      const pixels = await pointPixels(await centerSnapshot())
+      assert(Math.max(...pixels.center) > 100 && Math.max(...pixels.edge) > 100, `${name}/${mode}: the circle center and edge must be visible`)
+      assert(pixels.corners.every(pixel => Math.max(...pixel) < 100), `${name}/${mode}: the four square corners must be transparent`)
+    }
+    await evaluate('document.querySelector("[aria-label=恢复默认点大小]").click()')
+    assert.equal(await evaluate('document.querySelector("[aria-label=点大小]").value'), '2')
+    assert.equal(await evaluate('document.querySelector("[aria-label=恢复默认点大小]").disabled'), true)
+
+    // A clipped point must stay invisible when its display size changes.
+    await evaluate('Array.from(document.querySelectorAll(".point-appearance button")).find(b => b.textContent === "Z 切片").click()')
+    await evaluate(`(() => { const input = document.querySelector('[aria-label="Z 下限"]'); input.value = '6'; input.dispatchEvent(new Event('change')); })()`)
+    const clipped = await centerSnapshot()
+    await resizePoints(12)
+    assert.equal(await centerSnapshot(), clipped, `${name}: resizing must preserve the Z slice`)
+    await evaluate('Array.from(document.querySelectorAll(".point-appearance button")).find(b => b.textContent === "Z 切片").click()')
+
+    // Pick the edge of the enlarged center point and verify source coordinates.
+    await evaluate('Array.from(document.querySelectorAll(".point-appearance button")).find(b => b.textContent === "查坐标").click()')
+    const [x, y] = await evaluate('(() => { const b = document.querySelector("canvas").getBoundingClientRect(); return [b.x + b.width / 2 + 5, b.y + b.height / 2]; })()')
+    await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', buttons: 1, clickCount: 1, x, y })
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', buttons: 0, x, y })
+    assert.match(await evaluate('document.querySelector(".inspection-row code")?.textContent ?? ""'), /X 0\.000.*Y 0\.000.*Z 5\.000/)
+    await evaluate('Array.from(document.querySelectorAll(".point-appearance button")).find(b => b.textContent === "清除").click()')
+    // Outside the circle even after the existing 4 px click tolerance; the old square would hit.
+    await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', buttons: 1, clickCount: 1, x: x + 4, y: y + 9 })
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', buttons: 0, x: x + 4, y: y + 9 })
+    assert.equal(await evaluate('!!document.querySelector(".inspection-row code")'), false, `${name}: a clipped corner must not pick a point`)
+    if (name.endsWith('.gcode')) {
+      await evaluate('Array.from(document.querySelectorAll(".point-appearance button")).find(b => b.textContent === "查坐标").click()')
+      await evaluate('Array.from(document.querySelectorAll(".view-tools button")).find(b => b.textContent === "功率灰度").click()')
+      const grayscale = await pointPixels(await centerSnapshot())
+      assert(Math.max(...grayscale.center) - Math.min(...grayscale.center) < 5, `round points retain power grayscale: ${grayscale.center}`)
+      // Isolate the center layer so the cursor at Z=0/Z=10 cannot obscure the probe.
+      await evaluate('Array.from(document.querySelectorAll(".point-appearance button")).find(b => b.textContent === "Z 切片").click()')
+      await evaluate(`(() => { for (const label of ['Z 下限', 'Z 上限']) { const input = document.querySelector('[aria-label="' + label + '"]'); input.value = '5'; input.dispatchEvent(new Event('change')); } })()`)
+      await evaluate(`(() => { const range = document.querySelector('.playback input[type=range]'); range.value = 0; range.dispatchEvent(new Event('input')); })()`)
+      const beforePlayback = await pointPixels(await centerSnapshot())
+      assert(Math.max(...beforePlayback.center) < 100, `future points are hidden at playback start: ${beforePlayback.center}`)
+      await evaluate(`(() => { const range = document.querySelector('.playback input[type=range]'); range.value = range.max; range.dispatchEvent(new Event('input')); })()`)
+      const afterPlayback = await pointPixels(await centerSnapshot())
+      assert(Math.max(...afterPlayback.center) > 100 && afterPlayback.corners.every(pixel => Math.max(...pixel) < 100), 'completed playback reveals round points')
+    }
+  }
+
   for (const [name, expected] of [
     ['mixed.glb', /1 个网格.*3 个点/], ['mixed.obj', /1 个网格.*3 个点/],
     ['mesh.ply', /1 个网格/], ['points.ply', /2 个点/],
   ]) {
     await openFile(join(dir, name), '.model-footer')
     assert.match(await evaluate('document.querySelector(".model-footer").textContent'), expected)
+    if (name === 'mesh.ply') {
+      assert.equal(await evaluate('!!document.querySelector("[aria-label=点大小]")'), false)
+      await evaluate('Array.from(document.querySelectorAll(".point-appearance button")).find(b => b.textContent === "查看顶点").click()')
+      await until(() => evaluate('document.querySelector("[aria-label=点大小]")?.value === "12"'), 'vertex view retains point size')
+    } else {
+      assert.equal(await evaluate('document.querySelector("[aria-label=点大小]").value'), '12')
+    }
   }
   const pointsMs = await openFile(join(dir, 'million.pcd'), '.model-footer')
   assert.match(await evaluate('document.querySelector(".model-footer").textContent'), /1,000,000 个点/)
   await evaluate(`(() => { const range = document.querySelector('[aria-label="点大小"]'); range.value = '5'; range.dispatchEvent(new Event('input')); })()`)
-  assert.match(await evaluate('document.querySelector(".model-footer").textContent'), /5 px/)
+  assert.match(await evaluate('document.querySelector(".point-size-controls").textContent'), /5 px/)
 
   const beforeRotation = (await cdp('Page.captureScreenshot', { format: 'jpeg', quality: 35 })).data
   const [x, y] = await evaluate('(() => { const b = document.querySelector("canvas").getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()')
@@ -258,7 +357,7 @@ try {
   const frames = await evaluate('window.measureRotation = false; window.rotationFrames')
   const elapsed = performance.now() - rotating
   assert.notEqual((await cdp('Page.captureScreenshot', { format: 'jpeg', quality: 35 })).data, beforeRotation)
-  const peakMiB = Number(execFileSync('powershell.exe', ['-NoProfile', '-Command', `(Get-Process -Name 'TraceField' | Measure-Object PeakWorkingSet64 -Sum).Sum / 1MB`], { encoding: 'utf8', windowsHide: true }).trim())
+  const peakMiB = Number(execFileSync('powershell.exe', ['-NoProfile', '-Command', `(Get-Process -Name '${appArgs.length ? 'electron' : 'TraceField'}' | Measure-Object PeakWorkingSet64 -Sum).Sum / 1MB`], { encoding: 'utf8', windowsHide: true }).trim())
   assert.deepEqual(errors, [])
   console.log(JSON.stringify({ rasterMs, pointsMs, rotationFramesPerSecond: Math.round(frames * 1000 / elapsed), sumOfProcessPeakWorkingSetsMiB: Math.round(peakMiB) }))
 } finally {
