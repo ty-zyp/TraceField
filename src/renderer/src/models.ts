@@ -1,26 +1,44 @@
-import { Box3, BufferGeometry, DoubleSide, Group, LoadingManager, Mesh, MeshStandardMaterial, Points, PointsMaterial, type Object3D } from 'three'
+import { Box3, BufferAttribute, BufferGeometry, DoubleSide, Group, LoadingManager, Mesh, MeshStandardMaterial, Points, PointsMaterial, type Object3D } from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
-import { OBJLoader } from 'three/addons/loaders/OBJLoader.js'
+import { STLLoader } from 'three/addons/loaders/STLLoader.js'
 import { PCDLoader } from 'three/addons/loaders/PCDLoader.js'
 import { PLYLoader } from 'three/addons/loaders/PLYLoader.js'
+import { loadThreeMF } from './threeMF'
+import { loadOBJ } from './objMaterials'
+import type { ModelResource } from '../../shared/modelLibrary'
 import { disposeObject } from './viewport'
 import { pointCircleGLSL, pointColorGLSL, pointSliceGLSL, pointSliceUniforms, pointUniforms, updatePointUniforms, type PointAppearance, type PointHeight } from './pointAppearance'
 
-export async function loadModel(file: File, extension: string, asPoints = false) {
+export async function loadModel(file: File, extension: string, asPoints = false,
+  companions?: { path: string; resources: ModelResource[] }, signal?: AbortSignal) {
   let root = new Group()
+  const warnings: string[] = []
+  const urls: string[] = []
+  let finished!: () => void
+  const texturesLoaded = new Promise<void>(resolve => { finished = resolve })
+  const manager = new LoadingManager(finished, undefined, () => { warnings.push('部分贴图无法读取，已保留模型几何。') })
+  manager.setURLModifier(url => {
+    if (/^(blob:|data:)/i.test(url)) return url
+    throw new Error('模型引用了外部资源，请使用内嵌资源或通过模型库关联本地配套文件。')
+  })
+  manager.itemStart('tracefield-model')
+  let ended = false
   try {
+    signal?.throwIfAborted()
     if (extension === 'glb') {
-      const loader = new GLTFLoader(new LoadingManager())
-      loader.manager.setURLModifier((url) => {
-        if (/^(blob:|data:)/i.test(url)) return url
-        throw new Error('GLB 的资源需要内嵌在文件中。')
-      })
+      const loader = new GLTFLoader(manager)
       const gltf = await loader.parseAsync(await file.arrayBuffer(), '')
       root.add(gltf.scene)
       root.rotation.x = Math.PI / 2
     } else if (extension === 'obj') {
-      root.add(new OBJLoader().parse(await file.text()))
+      root.add(await loadOBJ(await file.text(), companions?.path ?? file.name, companions?.resources ?? [], manager, warnings, urls, signal))
       root.rotation.x = Math.PI / 2
+    } else if (extension === '3mf') {
+      root.add(loadThreeMF(await file.arrayBuffer(), manager))
+    } else if (extension === 'stl') {
+      const geometry = new STLLoader(manager).parse(await file.arrayBuffer())
+      const color = geometry.hasAttribute('color')
+      root.add(new Mesh(geometry, new MeshStandardMaterial({ color: color ? 0xffffff : 0x95b9ca, vertexColors: color, side: DoubleSide })))
     } else if (extension === 'ply') {
       const bytes = await file.arrayBuffer()
       const header = new TextDecoder().decode(bytes.slice(0, 65_536)).split(/\bend_header\b/, 1)[0]
@@ -39,7 +57,13 @@ export async function loadModel(file: File, extension: string, asPoints = false)
       }
     } else if (extension === 'pcd') {
       root.add(new PCDLoader().parse(await file.arrayBuffer()))
+    } else {
+      throw new Error('不支持的模型格式：' + extension)
     }
+    ended = true
+    manager.itemEnd('tracefield-model')
+    await texturesLoaded
+    signal?.throwIfAborted()
     if (asPoints) {
       const vertices = new Group()
       root.updateMatrixWorld(true)
@@ -68,6 +92,7 @@ export async function loadModel(file: File, extension: string, asPoints = false)
     root.traverse((object) => {
       if (object instanceof Points) {
         const position = object.geometry.getAttribute('position')
+        if (position) object.geometry.setAttribute('regionVisible', new BufferAttribute(new Uint8Array(position.count).fill(1), 1))
         const indices = object.geometry.index
         const count = position ? indices?.count ?? position.count : 0
         points += count
@@ -95,27 +120,32 @@ export async function loadModel(file: File, extension: string, asPoints = false)
     for (const material of pointMaterials) {
       material.onBeforeCompile = (shader) => {
         Object.assign(shader.uniforms, uniforms, slice)
-        shader.vertexShader = `${pointColorGLSL}\n${pointSliceGLSL}\nvarying vec3 pointTint;\nvarying float sliceClipped;\n${shader.vertexShader}`
+        shader.vertexShader = `${pointColorGLSL}\n${pointSliceGLSL}\nattribute float regionVisible;\nvarying float pointRegionVisible;\nvarying vec3 pointTint;\nvarying float sliceClipped;\n${shader.vertexShader}`
           .replace('#include <project_vertex>', `
+            pointRegionVisible = regionVisible;
             float pointZ = (modelMatrix * vec4(transformed, 1.0)).z;
             sliceClipped = outsidePointSlice(pointZ);
             if (pointAppearance != 0) pointTint = previewPointColor(pointZ);
             #include <project_vertex>`)
-        shader.fragmentShader = `${pointCircleGLSL}\nuniform int pointAppearance;\nvarying vec3 pointTint;\nvarying float sliceClipped;\n${shader.fragmentShader}`
+        shader.fragmentShader = `${pointCircleGLSL}\nuniform int pointAppearance;\nvarying float pointRegionVisible;\nvarying vec3 pointTint;\nvarying float sliceClipped;\n${shader.fragmentShader}`
           .replace('#include <color_fragment>', `
             diffuseColor.a *= pointCoverage();
             if (sliceClipped > 0.5) discard;
+            if (pointRegionVisible < 0.5) discard;
             #include <color_fragment>
             if (pointAppearance != 0) diffuseColor.rgb = sRGBTransferEOTF(vec4(pointTint, 1.0)).rgb;`)
       }
     }
     return {
-      root, points, meshes, bounds, height, slice,
+      root, points, meshes, bounds, height, slice, warnings: [...new Set(warnings)],
       setAppearance: (mode: PointAppearance, color: string) => updatePointUniforms(uniforms, mode, color),
     }
   } catch (error) {
     disposeObject(root)
     throw error
+  } finally {
+    if (!ended) manager.itemEnd('tracefield-model')
+    for (const url of urls) URL.revokeObjectURL(url)
   }
 }
 

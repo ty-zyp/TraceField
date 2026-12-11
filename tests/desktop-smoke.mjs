@@ -71,6 +71,8 @@ const files = {
   'points.gcode': 'G90\nG21\nG25X-10Y0Z0S500\nG25X0Y0Z5\nG25X10Y0Z10\nM2',
   'million.pcd': cloudFixture(),
   'frequency.gcode': 'G90\nG21\nM4 S800\nG0 F3000 Q40 S800\nG0X24.03Y12.9\nG1X40.8Y12.9F3000S800Q40\nG1X40.8Y26.97\nG1X24.03Y26.97\nG1X24.03Y12.9\nM5\nM2',
+  'search.gcode': 'G90\nM4S800\nG1X10 ; tag TAG\n; <script> tag\nG1X20 ; TAG\nG101 ; tag\nM2\n; ' + 'padding '.repeat(80) + 'far target',
+  'source-pages.gcode': Array.from({ length: 4015 }, (_, row) => row ? `G1X${row} ; source-${row + 1}` : 'G90').join('\n'),
 }
 await Promise.all(Object.entries(files).map(([name, data]) => writeFile(join(dir, name), data)))
 
@@ -170,6 +172,30 @@ try {
     return Math.round(performance.now() - started)
   }
 
+  await openFile(join(dir, 'source-pages.gcode'), '.playback input[type=range]:enabled')
+  await evaluate(`(() => {
+    window.originalSourceFetch = window.fetch;
+    window.fetch = (...args) => String(args[0]).startsWith('viewer-file:')
+      ? Promise.reject(new Error('Temporary source read failure')) : window.originalSourceFetch(...args);
+  })()`)
+  await evaluate(`(() => { const pane = document.querySelector('.source-scroll'); pane.scrollTop = 2200 * 23; pane.dispatchEvent(new Event('scroll')); })()`)
+  await until(() => evaluate('document.querySelector(".source-error")?.textContent.includes("Temporary source read failure")'), 'source failure explains cause')
+  assert(await evaluate('Array.from(document.querySelectorAll(".source-unavailable")).some(row => row.textContent.includes("暂未读取"))'))
+  assert.equal(await evaluate('document.querySelector(".play-button").disabled'), false)
+  await evaluate('window.fetch = window.originalSourceFetch; delete window.originalSourceFetch; document.querySelector(".source-error button").click()')
+  await until(() => evaluate('document.querySelector(".source-window")?.textContent.includes("source-2201")'), 'read later source page')
+  assert.equal(await evaluate('!!document.querySelector(".source-error")'), false)
+  await writeFile(join(dir, 'source-pages.gcode'), 'G90\nG1X77Y88\nM2')
+  // Read a new page straddling the cached blocks, after the on-disk source changes.
+  await evaluate(`(() => { const pane = document.querySelector('.source-scroll'); pane.scrollTop = 2040 * 23; pane.dispatchEvent(new Event('scroll')); })()`)
+  await until(() => evaluate('document.querySelector(".source-scroll")?.getAttribute("aria-busy") === "false" && !document.querySelector(".source-unavailable")'), 'snapshot remains readable across page boundary')
+  assert.equal(await evaluate('!!document.querySelector("[role=alert]")'), false)
+  assert(await evaluate('Array.from(document.querySelectorAll(".source-row")).every(row => row.querySelector("code").textContent.includes("source-" + row.querySelector("span").textContent))'))
+  await evaluate(`(() => { const range = document.querySelector('.playback input[type=range]'); range.value = range.max; range.dispatchEvent(new Event('input')); })()`)
+  assert.match(await evaluate('document.querySelector(".coordinates").textContent'), /4014\.000/)
+  await evaluate('document.querySelector(".reload-button").click()')
+  await until(() => evaluate('document.querySelector(".source-window")?.textContent.includes("G1X77Y88")'), 'explicit reload replaces source snapshot')
+
   await openFile(join(dir, 'frequency.gcode'), '.playback input[type=range]:enabled')
   assert.equal(await evaluate('!!document.querySelector("[aria-label=点大小]")'), false)
   await evaluate(`(() => { const range = document.querySelector('.playback input[type=range]'); range.value = range.max; range.dispatchEvent(new Event('input')); })()`)
@@ -180,8 +206,60 @@ try {
   await evaluate(`(() => { const range = document.querySelector('.playback input[type=range]'); range.value = range.max; range.dispatchEvent(new Event('input')); })()`)
   assert.match(await evaluate('document.querySelector(".coordinates").textContent'), /77\.000.*88\.000/)
 
+  async function searchText(text) {
+    await evaluate(`(() => { const input = document.querySelector('[aria-label="搜索源码"]'); input.value = ${JSON.stringify(text)}; input.dispatchEvent(new Event('input')); })()`)
+    await evaluate('document.querySelector(".source-search-input button[type=submit]").click()')
+    await until(() => evaluate('document.querySelector(".source-search-status")?.textContent.includes("条") || document.querySelector(".source-search-status")?.textContent.includes("未找到")'), 'source search completes')
+  }
+  async function searchLine(expected) {
+    await until(() => evaluate(`document.querySelector('.source-row.active > span')?.textContent === '${expected}'`), 'search source line ' + expected)
+  }
+  await openFile(join(dir, 'search.gcode'), '.playback input[type=range]:enabled')
+  await evaluate('document.querySelector(".play-button").click()')
+  await searchText('tag')
+  await searchLine(3)
+  assert.match(await evaluate('document.querySelector(".source-search-status").textContent'), /第 1 \/ 4 条/)
+  assert.equal(await evaluate('document.querySelector(".source-search-actions button").disabled'), true)
+  assert.equal(await evaluate('document.querySelector(".play-button").textContent'), '播放')
+  assert.equal(await evaluate('document.querySelector(".playback output").textContent'), '50%')
+  assert.match(await evaluate('document.querySelector(".coordinates").textContent'), /X\s*10\.000/)
+  assert.equal(await evaluate('document.querySelectorAll(".source-row.active mark").length'), 2)
+  await evaluate('document.querySelectorAll(".source-search-actions button")[1].click()')
+  await searchLine(4)
+  assert.match(await evaluate('document.querySelector(".coordinates").textContent'), /X\s*10\.000/)
+  for (const next of [5, 6]) {
+    await evaluate('document.querySelectorAll(".source-search-actions button")[1].click()')
+    await searchLine(next)
+  }
+  assert.equal(await evaluate('document.querySelectorAll(".source-search-actions button")[1].disabled'), true)
+  assert.match(await evaluate('document.querySelector(".coordinates").textContent'), /X\s*20\.000/)
+  await evaluate('document.querySelector("[aria-label=搜索源码]").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true }))')
+  await searchLine(5)
+  await evaluate('document.querySelector("[aria-label=搜索源码]").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))')
+  await searchLine(6)
+  await searchText('<script>')
+  await searchLine(4)
+  assert.equal(await evaluate('document.querySelector(".source-row.active mark").textContent'), '<script>')
+  assert.equal(await evaluate('document.querySelector(".source-window script")'), null)
+  await searchText('far target')
+  await searchLine(8)
+  assert(await evaluate('document.querySelector(".source-scroll").scrollLeft > 0'))
+  await searchText('missing text')
+  assert.match(await evaluate('document.querySelector(".source-search-status").textContent'), /未找到匹配行/)
+  assert(await evaluate('Array.from(document.querySelectorAll(".source-search-actions button")).slice(0, 2).every(button => button.disabled)'))
+  await evaluate('window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }))')
+  assert.equal(await evaluate('!!document.querySelector(".source-search")'), false)
+  await evaluate('window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, cancelable: true }))')
+  await until(() => evaluate('document.activeElement?.getAttribute("aria-label") === "搜索源码"'), 'Ctrl+F focuses source search')
+  await searchText('tag')
+  await evaluate('document.querySelector(".reload-button").click()')
+  await until(() => evaluate('document.querySelector("[aria-label=搜索源码]")?.value === "" && !document.querySelector(".placeholder[role=status]")'), 'reload clears search state')
+  await searchText('G1X20')
+  await searchLine(5)
+
   const line = join(fixtures, 'md2-handoff/_repeat-compare/v-mt-01-line-repeat-1.gcode')
   await openFile(line, '.playback input[type=range]:enabled')
+  assert.equal(await evaluate('document.querySelector("[aria-label=搜索源码]").value'), '')
   await evaluate('document.querySelectorAll(".view-tools button")[1].click()')
   assert.equal(await evaluate('document.querySelectorAll(".view-tools button")[1].getAttribute("aria-pressed")'), 'true')
   await evaluate('document.querySelector(".play-button").click()')
@@ -240,6 +318,32 @@ try {
   await until(() => evaluate('document.querySelector(".reference-panel").textContent.includes("已加载第 2,000,021 至 2,000,021 行")'), 'previous detail')
   await evaluate('Array.from(document.querySelectorAll(".reference-panel button")).find(button => button.textContent.includes("返回概览")).click()')
   assert.equal(await evaluate('document.querySelector(".play-button").disabled'), true)
+
+  // A cancelled worker must never publish its late results into the next query.
+  await evaluate(`(() => { const input = document.querySelector('[aria-label="搜索源码"]'); input.value = 'G1'; input.dispatchEvent(new Event('input')); })()`)
+  await evaluate(`(() => {
+    document.querySelector('.source-search-input button[type=submit]').click();
+    queueMicrotask(() => Array.from(document.querySelectorAll('.source-search-actions button')).find(button => button.textContent === '取消').click());
+  })()`)
+  await until(() => evaluate('document.querySelector(".source-search-status").textContent.includes("已取消")'), 'cancel source search')
+  await searchText('G91')
+  await searchLine(1)
+  assert.match(await evaluate('document.querySelector(".source-search-status").textContent'), /第 1 \/ 1 条/)
+  assert(await evaluate('!!document.querySelector(".search-range-hint")'))
+  assert.equal(await evaluate('document.querySelector(".play-button").disabled'), true)
+  await evaluate('document.querySelector(".search-range-hint button").click()')
+  await until(() => evaluate('document.querySelector(".reference-panel").textContent.includes("已加载第 1 至 1 行")'), 'load search result interval')
+  await searchLine(1)
+  assert.equal(await evaluate('!!document.querySelector(".search-range-hint")'), false)
+  await searchText('G1X1')
+  await searchLine(2)
+  assert.match(await evaluate('document.querySelector(".source-search-status").textContent'), /第 1 \/ 2,000,020 条/)
+  assert(await evaluate('!!document.querySelector(".search-range-hint")'))
+  await evaluate('document.querySelector(".search-range-hint button").click()')
+  await until(() => evaluate('!document.querySelector(".play-button").disabled'), 'search loads motion outside current interval')
+  await searchLine(2)
+  assert.match(await evaluate('document.querySelector(".coordinates").textContent'), /X\s*1\.000/)
+  assert.equal(await evaluate('document.querySelector(".playback output").textContent'), '100%')
 
   async function resizePoints(size) {
     await evaluate(`(() => { const input = document.querySelector('[aria-label="点大小"]'); input.value = '${size}'; input.dispatchEvent(new Event('input')); })()`)

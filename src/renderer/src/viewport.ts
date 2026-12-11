@@ -1,18 +1,23 @@
 import {
-  Box3, BufferAttribute, BufferGeometry, Color, DirectionalLight, GridHelper, Group,
+  Box3, Box3Helper, BufferAttribute, BufferGeometry, Color, DirectionalLight, GridHelper, Group,
   HemisphereLight, LineBasicMaterial, LineSegments, Matrix4, Mesh, MeshBasicMaterial, OrthographicCamera,
   GLSL3, Points, PointsMaterial, Scene, ShaderMaterial, SphereGeometry, Texture, Vector3, WebGLRenderer, WebGLRenderTarget,
   type Material, type Object3D,
 } from 'three'
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { FreeViewControls } from './FreeViewControls'
 import { engraving, layerChange, pulse, rapid, type PathData, type XYZ } from '../../shared/gcode'
+import { pathLength } from '../../shared/gcodeTimeline'
 import { defaultPointSize, pointCircleGLSL, pointColorGLSL, pointSliceGLSL, pointSliceUniforms, pointUniforms, updatePointUniforms, type PointAppearance, type PointHeight } from './pointAppearance'
+import { computePointRegion, exportPointRegion, inspectPointRegion, type PointBounds, type PointCloudInfo, type PointRegionSource, type PointRegionStats } from '../../shared/pointRegions'
 
 export type ViewMode = 'top' | 'orbit'
 export interface ViewOrientation {
   transform: string
   facing: XYZ
+  axes: [number, number][]
+  unitsPerPixel: number
 }
+export interface CameraBookmark { position: XYZ; target: XYZ; up: XYZ; zoom: number; span: number; mode: ViewMode }
 
 function createRenderer() {
   try {
@@ -63,20 +68,92 @@ export function disposeObject(root: Object3D) {
 }
 
 export class Viewport {
+  private isPointInSlice(position: XYZ) {
+    const { x: min, y: max } = this.slice.pointSlice.value
+    return min > max || position[2] >= min && position[2] <= max
+  }
+  pathEndpoint(path: PathData, index: number, x: number, y: number) {
+    const data = path.display ?? path
+    if (data.kinds[index] === pulse) return 3
+    const rect = this.host.getBoundingClientRect()
+    const distance = (vertex: number) => {
+      const p = new Vector3().fromArray(data.positions, index * 6 + vertex)
+      p.y = -p.y; p.project(this.camera)
+      return ((p.x + 1) * rect.width / 2 + rect.left - x) ** 2 + ((1 - p.y) * rect.height / 2 + rect.top - y) ** 2
+    }
+    return distance(0) < distance(3) ? 0 : 3
+  }
+  bookmark(): CameraBookmark {
+    return { position: this.camera.position.toArray(), target: this.controls.target.toArray(),
+      up: this.camera.up.toArray(), zoom: this.camera.zoom, span: this.span, mode: this.mode }
+  }
+  restoreBookmark(bookmark: CameraBookmark) {
+    this.camera.position.set(...bookmark.position); this.camera.up.set(...bookmark.up)
+    this.controls.target.set(...bookmark.target); this.camera.zoom = bookmark.zoom; this.span = bookmark.span
+    this.mode = bookmark.mode; this.controls.enableRotate = bookmark.mode === 'orbit'
+    this.camera.updateProjectionMatrix(); this.controls.update(); this.resize()
+  }
+  setBoxSelection(enabled: boolean) { this.controls.enabled = !enabled }
+  selectPathRegion(path: PathData, from: [number, number], to: [number, number]) {
+    const rect = this.host.getBoundingClientRect()
+    const left = Math.min(from[0], to[0]) - rect.left, right = Math.max(from[0], to[0]) - rect.left
+    const top = Math.min(from[1], to[1]) - rect.top, bottom = Math.max(from[1], to[1]) - rect.top
+    const data = path.display ?? path
+    const material = (this.pathLines ?? this.pathPoints)?.material
+    if (!material || this.content?.visible === false) return null
+    const visible = (this.pathLines ?? this.pathPoints)!.geometry.getAttribute('entryVisible')
+    const point = new Vector3()
+    const project = (index: number) => {
+      point.fromArray(data.positions, index).setY(-data.positions[index + 1]).project(this.camera)
+      return { x: (point.x + 1) * rect.width / 2, y: (1 - point.y) * rect.height / 2, z: point.z }
+    }
+    let first = Infinity, last = 0, count = 0
+    const ratio = material.uniforms.cursor.value as number
+    const total = pathLength(path)
+    for (let i = 0; i < data.lines.length; i++) {
+      if (visible.getX(i * 2) < 0.5 || material.uniforms.hideTravel.value && data.kinds[i] < 2) continue
+      if (ratio >= 0 && (path.display?.starts[i] ?? data.distances[i - 1] ?? 0) / total > ratio) continue
+      const a = project(i * 6), b = project(i * 6 + 3)
+      if (a.z < -1 && b.z < -1 || a.z > 1 && b.z > 1) continue
+      if (data.kinds[i] === pulse) {
+        if (ratio >= 0 && data.distances[i] / total > ratio || !this.isPointInSlice([data.positions[i * 6 + 3], data.positions[i * 6 + 4], data.positions[i * 6 + 5]])) continue
+        if (b.x < left || b.x > right || b.y < top || b.y > bottom) continue
+      } else {
+        let start = 0, end = ratio < 0 ? 1 : Math.min(1, Math.max(0, (ratio * total - (path.display?.starts[i] ?? data.distances[i - 1] ?? 0)) / (data.distances[i] - (path.display?.starts[i] ?? data.distances[i - 1] ?? 0))))
+        const dx = b.x - a.x, dy = b.y - a.y
+        let inside = true
+        for (const [p, q] of [[-dx, a.x - left], [dx, right - a.x], [-dy, a.y - top], [dy, bottom - a.y]]) {
+          if (!p) { if (q < 0) inside = false; continue }
+          const t = q / p
+          if (p < 0) start = Math.max(start, t); else end = Math.min(end, t)
+        }
+        if (!inside || start > end) continue
+      }
+      first = Math.min(first, data.lines[i]); last = Math.max(last, data.lines[i]); count++
+    }
+    return count ? { first, last, count } : null
+  }
   private readonly pickScene = new Scene()
   private readonly pickPixels = new Uint8Array(9 * 9 * 4)
   private pickTarget?: WebGLRenderTarget
   private pickMaterial?: ShaderMaterial
   private pickLines?: LineSegments
   private modelPickRanges: { start: number; end: number; object: Points }[] = []
+  private pointRegionBox: PointBounds | null = null
+  private pointRegionSelection?: Uint8Array[]
+  private pointRegionMasks: Uint8Array[] = []
+  private pointRegionHelper?: Box3Helper
+  private pointRegionGeneration = 0
+  private pointRegionOperation = 0
   private readonly inspection = new Group()
+  private readonly inspectionMarkers: Group[] = []
   private reference?: Group
   private referenceMaterials = new Map<Material, { opacity: number; transparent: boolean; depthWrite: boolean }>()
   private readonly scene = new Scene()
   private readonly camera = new OrthographicCamera(-1, 1, 1, -1, 0.001, 100_000)
   private readonly renderer: WebGLRenderer
   private readonly antialias: boolean
-  private readonly controls: OrbitControls
+  private readonly controls: FreeViewControls
   private readonly observer: ResizeObserver
   private content: Object3D | null = null
   private grid: GridHelper | null = null
@@ -107,7 +184,7 @@ export class Viewport {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
     this.host.append(this.renderer.domElement)
     this.camera.up.set(0, 0, 1)
-    this.controls = new OrbitControls(this.camera, this.renderer.domElement)
+    this.controls = new FreeViewControls(this.camera, this.renderer.domElement)
     this.controls.zoomToCursor = true
     this.controls.addEventListener('change', this.cameraChanged)
     this.scene.add(new HemisphereLight(0xffffff, 0x536273, 2))
@@ -127,17 +204,18 @@ export class Viewport {
   }
 
   private readonly viewRotation = new Matrix4()
-  private orientationTransform = ''
 
   private cameraChanged = () => {
     const rotation = this.viewRotation.makeRotationFromQuaternion(this.camera.quaternion).transpose().elements
     // Convert between Three.js Y-up screen coordinates and CSS Y-down coordinates.
     const values = rotation.map((value, index) => (index % 4 === 1) !== (Math.floor(index / 4) === 1) ? -value : value)
     const transform = `matrix3d(${values.join(',')})`
-    if (transform !== this.orientationTransform) {
-      this.orientationTransform = transform
-      this.onOrientation({ transform, facing: [rotation[2], rotation[6], rotation[10]] })
-    }
+      this.onOrientation({ transform, facing: [rotation[2], rotation[6], rotation[10]],
+        axes: [0, 1, 2].map(axis => {
+          const sign = axis === 1 && !!(this.pathLines || this.pathPoints) ? -1 : 1
+          return [rotation[axis * 4] * sign, -rotation[axis * 4 + 1] * sign] as [number, number]
+        }),
+        unitsPerPixel: (this.camera.top - this.camera.bottom) / (this.camera.zoom * Math.max(1, this.host.clientHeight)) })
     this.render()
   }
 
@@ -145,12 +223,26 @@ export class Viewport {
     if (this.frame) return
     this.frame = requestAnimationFrame(() => {
       this.frame = 0
-      if (this.marker?.visible) {
-        const worldPerPixel = (this.camera.top - this.camera.bottom) / (this.camera.zoom * Math.max(1, this.host.clientHeight))
-        this.marker.scale.setScalar(4 * worldPerPixel)
-      }
+      this.updateScreenMarkers()
       this.renderer.render(this.scene, this.camera)
     })
+  }
+
+  private updateScreenMarkers() {
+    // Use CSS pixels: the renderer already handles the display's pixel density.
+    const radius = 4 * (this.camera.top - this.camera.bottom) / (this.camera.zoom * Math.max(1, this.host.clientHeight))
+    if (this.marker?.visible) this.marker.scale.setScalar(radius)
+    for (const marker of this.inspectionMarkers) marker.scale.setScalar(radius)
+  }
+
+  capture(): Promise<Blob> {
+    if (this.renderer.getContext().isContextLost()) return Promise.reject(new Error('视口尚未恢复，暂时无法截图。'))
+    this.updateScreenMarkers()
+    this.renderer.render(this.scene, this.camera)
+    return new Promise((resolve, reject) => this.renderer.domElement.toBlob(blob => {
+      if (blob) resolve(blob)
+      else reject(new Error('无法生成截图。'))
+    }, 'image/png'))
   }
 
   private resize() {
@@ -162,7 +254,8 @@ export class Viewport {
     Object.assign(this.camera, { left: -x, right: x, top: y, bottom: -y })
     this.camera.updateProjectionMatrix()
     this.renderer.setSize(width, height)
-    this.render()
+    this.controls.handleResize()
+    this.cameraChanged()
   }
 
   fit(preserveDirection = false) {
@@ -176,7 +269,8 @@ export class Viewport {
     this.camera.far = this.span * 500
     const offset = preserveDirection
       ? this.camera.position.clone().sub(this.controls.target).normalize()
-      : this.mode === 'top' ? new Vector3(0, -0.000001, 1) : new Vector3(0.8, -1, 0.85)
+      : this.mode === 'top' ? new Vector3(0, 0, 1) : new Vector3(0.8, -1, 0.85)
+    if (!preserveDirection) this.camera.up.set(0, this.mode === 'top' ? 1 : 0, this.mode === 'top' ? 0 : 1)
     this.camera.position.copy(center).addScaledVector(offset, this.span * 2)
     this.controls.target.copy(center)
     this.controls.enableRotate = this.mode === 'orbit'
@@ -190,12 +284,19 @@ export class Viewport {
     this.fit()
   }
 
+  setSensitivity(value: { rotationSensitivity: number; zoomSensitivity: number }) {
+    this.controls.rotationSensitivity = value.rotationSensitivity
+    this.controls.zoomSensitivity = value.zoomSensitivity
+  }
+
   lookFrom(direction: XYZ) {
     const [x, y, z] = direction
-    this.mode = z > 0 ? 'top' : 'orbit'
+    // Choosing the cube's top face in 3D changes direction without locking rotation.
+    this.mode = z > 0 && this.mode === 'top' ? 'top' : 'orbit'
     const target = this.controls.target
     const distance = this.camera.position.distanceTo(target)
-    const offset = new Vector3(x, z ? -0.000001 : y, z).normalize()
+    const offset = new Vector3(x, y, z).normalize()
+    this.camera.up.set(0, z ? 1 : 0, z ? 0 : 1)
     this.camera.position.copy(target).addScaledVector(offset, distance)
     this.controls.enableRotate = this.mode === 'orbit'
     this.controls.update()
@@ -204,6 +305,15 @@ export class Viewport {
   }
 
   clear(keepReference = false) {
+    this.pointRegionGeneration++
+    this.pointRegionBox = null
+    this.pointRegionSelection = undefined
+    this.pointRegionMasks = []
+    if (this.pointRegionHelper) {
+      this.scene.remove(this.pointRegionHelper)
+      disposeObject(this.pointRegionHelper)
+      this.pointRegionHelper = undefined
+    }
     if (!keepReference) this.clearReference()
     this.hasCursor = false
     this.showInspection([])
@@ -247,7 +357,9 @@ export class Viewport {
     this.reference = new Group()
     // The reference shares the G-code display convention while keeping its source coordinates.
     this.reference.scale.y = -1
-    this.reference.add(root)
+    const alignment = new Group()
+    alignment.add(root)
+    this.reference.add(alignment)
     root.traverse((object) => {
       const material = (object as Mesh).material
       if (!material) return
@@ -269,6 +381,26 @@ export class Viewport {
       if (material instanceof PointsMaterial) material.alphaToCoverage = this.antialias && !transparent
       material.opacity = original.opacity * opacity
       material.depthWrite = opacity === 1 && original.depthWrite
+    }
+    this.render()
+  }
+
+  setReferenceTransform(position: XYZ, degrees: XYZ) {
+    const root = this.reference?.children[0]
+    if (!root) return
+    root.position.set(...position)
+    root.rotation.set(...degrees.map(value => value * Math.PI / 180) as XYZ)
+    root.updateMatrixWorld(true)
+    this.render()
+  }
+
+  setPathFilter(visible: Float32Array) {
+    for (const object of [this.pathLines, this.pathPoints]) {
+      if (!object) continue
+      const attribute = object.geometry.getAttribute('entryVisible')
+      if (attribute instanceof BufferAttribute && attribute.count === visible.length) {
+        attribute.array.set(visible); attribute.needsUpdate = true
+      } else object.geometry.setAttribute('entryVisible', new BufferAttribute(visible, 1))
     }
     this.render()
   }
@@ -300,10 +432,25 @@ export class Viewport {
     this.show(root, 'orbit', bounds, bounds.min.z)
     this.slice = slice
     let start = 0
+    const seenGeometry = new Set<BufferGeometry>()
     root.traverseVisible((object) => {
       if (!(object instanceof Points)) return
       const count = object.geometry.getAttribute('position')?.count ?? 0
       if (!count) return
+      if (seenGeometry.has(object.geometry)) {
+        // Shared positions may be instanced at different transforms; their ROI masks differ.
+        const geometry = new BufferGeometry()
+        for (const name of Object.keys(object.geometry.attributes)) geometry.setAttribute(name, object.geometry.getAttribute(name))
+        geometry.setIndex(object.geometry.index)
+        geometry.boundingBox = object.geometry.boundingBox?.clone() ?? null
+        geometry.boundingSphere = object.geometry.boundingSphere?.clone() ?? null
+        geometry.setDrawRange(object.geometry.drawRange.start, object.geometry.drawRange.count)
+        object.geometry = geometry
+      }
+      seenGeometry.add(object.geometry)
+      const mask = new Uint8Array(count).fill(1)
+      object.geometry.setAttribute('regionVisible', new BufferAttribute(mask, 1))
+      this.pointRegionMasks.push(mask)
       const material = new ShaderMaterial({
         glslVersion: GLSL3,
         uniforms: { firstPoint: { value: start + 1 }, pointSize: this.pointSize, ...slice },
@@ -311,10 +458,13 @@ export class Viewport {
           ${pointSliceGLSL}
           uniform int firstPoint;
           uniform float pointSize;
+          in float regionVisible;
+          flat out float visibleRegion;
           flat out int entry;
           flat out float sliceClipped;
           void main() {
             entry = gl_VertexID + firstPoint;
+            visibleRegion = regionVisible;
             sliceClipped = outsidePointSlice((modelMatrix * vec4(position, 1.0)).z);
             gl_PointSize = max(3.0, pointSize);
             gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
@@ -322,10 +472,12 @@ export class Viewport {
         fragmentShader: `
           ${pointCircleGLSL}
           flat in int entry;
+          flat in float visibleRegion;
           flat in float sliceClipped;
           out vec4 pickColor;
           void main() {
             if (pointRadius() > 0.5) discard;
+            if (visibleRegion < 0.5) discard;
             if (sliceClipped > 0.5) discard;
             pickColor = vec4(float(entry & 255), float((entry >> 8) & 255), float((entry >> 16) & 255), 255.0) / 255.0;
           }`,
@@ -337,6 +489,123 @@ export class Viewport {
       this.modelPickRanges.push({ start, end: start + count, object })
       start += count
     })
+  }
+
+  pointCloudInfo(): PointCloudInfo | null {
+    if (!this.modelPickRanges.length) return null
+    const bounds = new Box3()
+    let count = 0
+    for (const range of this.modelPickRanges) {
+      bounds.expandByObject(range.object)
+      count += range.end - range.start
+    }
+    return bounds.isEmpty() ? null : { count, bounds: { min: bounds.min.toArray(), max: bounds.max.toArray() } }
+  }
+
+  private pointSources(): PointRegionSource[] {
+    this.content?.updateMatrixWorld(true)
+    return this.modelPickRanges.map(({ object, start, end }) => {
+      const position = object.geometry.getAttribute('position')
+      const color = object.geometry.getAttribute('color')
+      const matrix = object.matrixWorld.elements.slice()
+      const indices = object.geometry.index
+      const draw = object.geometry.drawRange
+      let drawn: Uint8Array | undefined
+      if (indices || draw.start || Number.isFinite(draw.count)) {
+        drawn = new Uint8Array(position.count)
+        const count = indices?.count ?? position.count
+        for (let i = Math.max(0, draw.start); i < Math.min(count, draw.start + draw.count); i++) drawn[indices?.getX(i) ?? i] = 1
+      }
+      const srgb = (value: number) => Math.round(255 * Math.max(0, Math.min(1,
+        value <= 0.0031308 ? value * 12.92 : 1.055 * value ** (1 / 2.4) - 0.055)))
+      return {
+        count: end - start,
+        readPosition(index: number, target: XYZ) {
+          if (drawn && !drawn[index]) { target[0] = NaN; target[1] = target[2] = 0; return }
+          const x = position.getX(index), y = position.getY(index), z = position.getZ(index)
+          target[0] = matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12]
+          target[1] = matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13]
+          target[2] = matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14]
+        },
+        readColor: color ? (index: number, target: XYZ) => {
+          target[0] = srgb(color.getX(index)); target[1] = srgb(color.getY(index)); target[2] = srgb(color.getZ(index))
+        } : undefined,
+      }
+    })
+  }
+
+  private currentPointSlice(): PointHeight | null {
+    const { x, y } = this.slice.pointSlice.value
+    return x <= y ? [x, y] : null
+  }
+
+  private commitPointRegion(masks: Uint8Array[], box: PointBounds | null, selection?: Uint8Array[]) {
+    this.pointRegionMasks = masks
+    this.pointRegionBox = box ? { min: [...box.min], max: [...box.max] } : null
+    this.pointRegionSelection = selection
+    this.modelPickRanges.forEach(({ object }, index) => {
+      const attribute = object.geometry.getAttribute('regionVisible') as BufferAttribute
+      attribute.array.set(masks[index]); attribute.needsUpdate = true
+    })
+    if (this.pointRegionHelper) {
+      this.scene.remove(this.pointRegionHelper)
+      disposeObject(this.pointRegionHelper)
+      this.pointRegionHelper = undefined
+    }
+    if (box) {
+      this.pointRegionHelper = new Box3Helper(new Box3(new Vector3(...box.min), new Vector3(...box.max)), 0x60a5fa)
+      this.scene.add(this.pointRegionHelper)
+    }
+    this.showInspection([])
+    this.render()
+  }
+
+  async filterPointCloud(box: PointBounds | null, signal?: AbortSignal,
+    progress?: (processed: number, total: number) => void): Promise<PointRegionStats> {
+    const generation = this.pointRegionGeneration, operation = ++this.pointRegionOperation
+    const result = await computePointRegion(this.pointSources(), { box, selection: this.pointRegionSelection,
+      slice: this.currentPointSlice(), signal, progress })
+    signal?.throwIfAborted()
+    if (generation !== this.pointRegionGeneration || operation !== this.pointRegionOperation) throw new DOMException('点云操作已取消。', 'AbortError')
+    this.commitPointRegion(result.masks, box, this.pointRegionSelection)
+    return result.stats
+  }
+
+  async selectPointCloudRegion(from: [number, number], to: [number, number], keep: 'inside' | 'outside',
+    signal?: AbortSignal, progress?: (processed: number, total: number) => void): Promise<PointRegionStats> {
+    const generation = this.pointRegionGeneration, operation = ++this.pointRegionOperation
+    const rect = this.host.getBoundingClientRect()
+    this.camera.updateMatrixWorld(true)
+    const projection = new Matrix4().multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse).elements.slice()
+    const result = await computePointRegion(this.pointSources(), { box: this.pointRegionBox,
+      selection: this.pointRegionMasks, slice: this.currentPointSlice(), signal, progress,
+      screen: { projection, width: rect.width, height: rect.height,
+        from: [from[0] - rect.left, from[1] - rect.top], to: [to[0] - rect.left, to[1] - rect.top], keep } })
+    signal?.throwIfAborted()
+    if (generation !== this.pointRegionGeneration || operation !== this.pointRegionOperation) throw new DOMException('点云操作已取消。', 'AbortError')
+    this.commitPointRegion(result.masks, this.pointRegionBox, result.masks)
+    return result.stats
+  }
+
+  async resetPointCloudRegion(signal?: AbortSignal): Promise<PointRegionStats> {
+    const generation = this.pointRegionGeneration, operation = ++this.pointRegionOperation
+    const result = await computePointRegion(this.pointSources(), { slice: this.currentPointSlice(), signal })
+    signal?.throwIfAborted()
+    if (generation !== this.pointRegionGeneration || operation !== this.pointRegionOperation) throw new DOMException('点云操作已取消。', 'AbortError')
+    this.commitPointRegion(result.masks, null)
+    return result.stats
+  }
+
+  async pointCloudStats(signal?: AbortSignal): Promise<PointRegionStats> {
+    const result = await inspectPointRegion(this.pointSources(), this.pointRegionMasks, this.currentPointSlice(), signal)
+    return { ...result, cropped: !!this.pointRegionBox, isolated: !!this.pointRegionSelection }
+  }
+
+  async exportPointCloud(format: 'ply' | 'xyz', signal?: AbortSignal): Promise<Blob> {
+    const generation = this.pointRegionGeneration
+    const result = await exportPointRegion(this.pointSources(), this.pointRegionMasks, format, this.currentPointSlice(), signal)
+    if (generation !== this.pointRegionGeneration) throw new DOMException('点云操作已取消。', 'AbortError')
+    return result
   }
 
   private preparePointMaterials(root: Object3D) {
@@ -352,7 +621,8 @@ export class Viewport {
     })
   }
 
-  showPath(path: PathData, keepReference = false) {
+  showPath(source: PathData, keepReference = false) {
+    const path = source.display ? { ...source, ...source.display } : source
     const group = new Group()
     // Match LDS: program X goes right and program Y goes down in the top view.
     group.scale.y = -1
@@ -362,7 +632,7 @@ export class Viewport {
     this.show(group, path.pointMode ? 'orbit' : 'top', bounds.clone().applyMatrix4(group.matrix), path.pointMode ? minZ : Math.min(0, minZ), keepReference)
     if (!path.kinds.length) return
 
-    const total = path.distances.at(-1)!
+    const total = pathLength(source)
     const geometry = new BufferGeometry()
     geometry.setAttribute('position', new BufferAttribute(path.positions, 3))
     geometry.boundingBox = bounds
@@ -374,7 +644,7 @@ export class Viewport {
     if (path.pointMode) {
       for (const kind of path.kinds) {
         if (kind === pulse) pointCount++
-        else if (kind !== layerChange) lineCount++
+        else lineCount++
       }
     }
     const pointIndices = new Uint32Array(pointCount)
@@ -392,14 +662,14 @@ export class Viewport {
       const strength = Math.round(path.powers[index] / maxPower * 255)
       styles[vertex] = styles[vertex + 1] = style
       strengths[vertex] = strengths[vertex + 1] = strength
-      route[vertex] = (path.distances[index - 1] ?? 0) / total
+      route[vertex] = (source.display?.starts[index] ?? path.distances[index - 1] ?? 0) / total
       route[vertex + 1] = path.distances[index] / total
       if (kind === pulse) {
         pointIndices[pointOffset++] = vertex + 1
         const z = path.positions[(vertex + 1) * 3 + 2]
         minPointZ = Math.min(minPointZ, z)
         maxPointZ = Math.max(maxPointZ, z)
-      } else if (kind !== layerChange && lineIndices) {
+      } else if (lineIndices) {
         lineIndices[lineOffset++] = vertex
         lineIndices[lineOffset++] = vertex + 1
       }
@@ -407,6 +677,7 @@ export class Viewport {
     geometry.setAttribute('segmentStyle', new BufferAttribute(styles, 1))
     geometry.setAttribute('strength', new BufferAttribute(strengths, 1, true))
     geometry.setAttribute('route', new BufferAttribute(route, 1))
+    geometry.setAttribute('entryVisible', new BufferAttribute(new Float32Array(route.length).fill(1), 1))
     const height: PointHeight | null = pointCount ? [minPointZ, maxPointZ] : null
     this.pathPointUniforms = pointUniforms(height ?? undefined)
     this.slice = pointSliceUniforms()
@@ -422,6 +693,8 @@ export class Viewport {
         attribute float segmentStyle;
         attribute float strength;
         attribute float route;
+        attribute float entryVisible;
+        varying float visibleEntry;
         varying vec3 lineTint;
         varying float lineRoute;
         varying float lineMoving;
@@ -440,6 +713,7 @@ export class Viewport {
             lineTint = mix(vec3(78.0, 216.0, 187.0), vec3(171.0, 255.0, 228.0), strength) / 255.0;
           }
           lineRoute = route;
+          visibleEntry = entryVisible;
           lineMoving = segmentStyle < 1.5 ? 1.0 : 0.0;
           isPoint = segmentStyle > 2.5 ? 1.0 : 0.0;
           sliceClipped = segmentStyle > 2.5 ? outsidePointSlice(position.z) : 0.0;
@@ -452,11 +726,13 @@ export class Viewport {
         uniform bool hideTravel;
         varying vec3 lineTint;
         varying float lineRoute;
+        varying float visibleEntry;
         varying float lineMoving;
         varying float isPoint;
         varying float sliceClipped;
         void main() {
           float coverage = 1.0;
+          if (visibleEntry < 0.5) discard;
           if (isPoint > 0.5) coverage = pointCoverage();
           if (sliceClipped > 0.5) discard;
           if (hideTravel && lineMoving > 0.5) discard;
@@ -484,6 +760,8 @@ export class Viewport {
         ${pointSliceGLSL}
         uniform float pointSize;
         in float route;
+        in float entryVisible;
+        flat out float visibleEntry;
         in float segmentStyle;
         flat out int entry;
         flat out float style;
@@ -491,6 +769,7 @@ export class Viewport {
         out float distanceAlongPath;
         void main() {
           entry = gl_VertexID / 2 + 1;
+          visibleEntry = entryVisible;
           style = segmentStyle;
           sliceClipped = segmentStyle > 2.5 ? outsidePointSlice(position.z) : 0.0;
           distanceAlongPath = route;
@@ -502,12 +781,14 @@ export class Viewport {
         uniform float cursor;
         uniform bool hideTravel;
         flat in int entry;
+        flat in float visibleEntry;
         flat in float style;
         flat in float sliceClipped;
         in float distanceAlongPath;
         out vec4 pickColor;
         void main() {
           if (style > 2.5 && pointRadius() > 0.5) discard;
+          if (visibleEntry < 0.5) discard;
           if (sliceClipped > 0.5) discard;
           if ((hideTravel && style < 1.5) || (cursor >= 0.0 && distanceAlongPath > cursor)) discard;
           pickColor = vec4(float(entry & 255), float((entry >> 8) & 255), float((entry >> 16) & 255), 255.0) / 255.0;
@@ -524,6 +805,7 @@ export class Viewport {
     this.marker = new Mesh(new SphereGeometry(1, 16, 12), new MeshBasicMaterial({ color: 0xffefae, depthTest: false, depthWrite: false }))
     this.marker.renderOrder = 1
     group.add(this.marker)
+    this.cameraChanged()
     return height
   }
 
@@ -584,18 +866,27 @@ export class Viewport {
   showInspection(points: XYZ[]) {
     disposeObject(this.inspection)
     this.inspection.clear()
-    const radius = this.span * 0.008
+    this.inspectionMarkers.length = 0
+    const geometry = points.length ? new SphereGeometry(1, 24, 16) : undefined
+    const outlineMaterial = points.length ? new MeshBasicMaterial({ color: 0x101922, depthTest: false, depthWrite: false }) : undefined
     points.forEach((point, index) => {
-      const marker = new Mesh(new SphereGeometry(radius, 12, 8), new MeshBasicMaterial({
-        color: index === 0 ? 0x7be7c9 : 0xffb45e, depthTest: false,
+      const marker = new Group()
+      const outline = new Mesh(geometry!, outlineMaterial!)
+      const center = new Mesh(geometry!, new MeshBasicMaterial({
+        color: index === 0 ? 0x7be7c9 : 0xffb45e, depthTest: false, depthWrite: false,
       }))
+      // 8 px outer diameter, with a 1 px outline and a 6 px colored center.
+      center.scale.setScalar(0.75)
+      outline.renderOrder = 3
+      center.renderOrder = 4
+      marker.add(outline, center)
       marker.position.set(...point)
-      marker.renderOrder = 2
+      this.inspectionMarkers.push(marker)
       this.inspection.add(marker)
     })
     if (points.length === 2) {
       const geometry = new BufferGeometry().setFromPoints(points.map(point => new Vector3(...point)))
-      const segment = new LineSegments(geometry, new LineBasicMaterial({ color: 0xf4f7ff, depthTest: false }))
+      const segment = new LineSegments(geometry, new LineBasicMaterial({ color: 0xf4f7ff, depthTest: false, depthWrite: false }))
       segment.renderOrder = 2
       this.inspection.add(segment)
     }

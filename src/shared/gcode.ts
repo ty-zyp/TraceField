@@ -1,3 +1,6 @@
+import { parseRepeatedLines } from './gcodeRepeat'
+import { executionAt, sourceDistance, type PathRun, type RepeatBlock, type DisplayPath } from './gcodeTimeline'
+
 export type XYZ = [number, number, number]
 export const rapid = 0
 export const travel = 1
@@ -18,6 +21,8 @@ export interface PathData {
   pointMode: boolean
   positions: Float32Array
   kinds: Uint8Array
+  feeds: Float32Array
+  motions: Uint8Array
   powers: Float32Array
   lines: Uint32Array
   distances: Float64Array
@@ -25,7 +30,11 @@ export interface PathData {
   end: XYZ
   issue: { line: number; message: string } | null
   limitReached: boolean
-  previewedLoops: number
+  runs?: PathRun[]
+  loops?: RepeatBlock[]
+  totalDistance?: number
+  display?: DisplayPath
+  loopLimited?: boolean
   skipped: { count: number; firstLine: number; codes: number[] } | null
   ignored: { count: number; examples: { line: number; message: string }[] } | null
   diagnostics: DiagnosticGroup[]
@@ -33,7 +42,7 @@ export interface PathData {
 
 class UnsupportedBlock extends Error {}
 
-function arcPoints(from: XYZ, to: XYZ, words: Map<string, number>, units: number, clockwise: boolean): XYZ[] {
+function arcPoints(from: XYZ, to: XYZ, words: ReadonlyMap<string, number>, units: number, clockwise: boolean): XYZ[] {
   const [x, y, z] = from
   const dx = to[0] - x
   const dy = to[1] - y
@@ -77,7 +86,7 @@ function arcPoints(from: XYZ, to: XYZ, words: Map<string, number>, units: number
   })
 }
 
-function readBlock(source: string, pointMode: boolean) {
+function readBlock(source: string, pointMode: boolean): { words: ReadonlyMap<string, number>; g: readonly number[]; m: readonly number[] } {
   const text = source.replace(/\([^()]*\)/g, '').split(';', 1)[0].replace(/\s/g, '').toUpperCase()
   const words = new Map<string, number>()
   const g: number[] = []
@@ -105,8 +114,29 @@ function readBlock(source: string, pointMode: boolean) {
 
 export const pointCommand = /(?:^|[\r\n])[ \t]*(?:N\d+[ \t]*)?G0*25(?![\d.])/i
 
-export function* parseGcodeLines(pointMode: boolean, options: { overview?: boolean; first?: number; last?: number } = {}): Generator<void, PathData, string | null> {
+/** State at an accepted source-line boundary, without retained preview geometry. */
+export interface LinearCheckpoint {
+  end: XYZ
+  absolute: boolean; units: number; motion: number; enabled: boolean; feed: number; power: number
+  crystal: boolean; curved: boolean; slide: boolean; pointMode: boolean; entries: number
+  refractiveRate: number; materialAnchor?: number; machineFocus?: number; pendingHeight?: number
+  absoluteWrites: number[]; errors: number
+  skippedCount: number; firstSkippedLine: number; skippedCodes: number[]
+  ignoredCount: number; ignoredExamples: { line: number; message: string }[]; knownReasons: string[]
+  diagnostics: DiagnosticGroup[]; otherDiagnostics: DiagnosticGroup
+}
+export interface GcodeParserCheckpoint { line: number; state: LinearCheckpoint; replayedLines?: number }
+export interface ParseOptions {
+  overview?: boolean; first?: number; last?: number; loopBufferBytes?: number
+  resume?: GcodeParserCheckpoint
+  checkpointInterval?: number
+  onCheckpoint?: (checkpoint: GcodeParserCheckpoint) => void
+}
+
+export function createLinearParser(pointMode: boolean, options: ParseOptions = {}) {
   let positions = new Float32Array(4096 * 6)
+  let feeds = new Float32Array(4096)
+  let motions = new Uint8Array(4096)
   let kinds = new Uint8Array(4096)
   let powers = new Float32Array(4096)
   let lines = new Uint32Array(4096)
@@ -119,6 +149,7 @@ export function* parseGcodeLines(pointMode: boolean, options: { overview?: boole
   let units = 1
   let motion = 0
   let enabled = false
+  let feed = -1
   let power = 0
   let length = 0
   let line = 0
@@ -139,13 +170,42 @@ export function* parseGcodeLines(pointMode: boolean, options: { overview?: boole
   let materialAnchor: number | undefined
   let machineFocus: number | undefined
   let pendingHeight: number | undefined
-  let cuteng = false
-  let loopStart = 0
-  let previewedLoops = 0
+  const absoluteWrites = [0, 0, 0]
+  let passBounds: PathData['bounds'] = null
+  let passSawCoordinates = false
+  let passMotionIndependent = false
   let ignoredCount = 0
+  let reporting = true
+  let errors = 0
+  const knownReasons = new Set<string>()
   const ignoredExamples: { line: number; message: string }[] = []
   const diagnostics = new Map<string, DiagnosticGroup>()
   const otherDiagnostics: DiagnosticGroup = { reason: '其他解析原因', count: 0, firstLine: 0 }
+  let previousBlock: ReturnType<typeof readBlock> | undefined
+  let previousSource: string | undefined
+  let previousPointMode = pointMode
+
+  const resumed = options.resume?.state
+  if (resumed) {
+    end = [...resumed.end]
+    ;({ absolute, units, motion, enabled, feed, power, crystal, curved, slide, pointMode, entries,
+      refractiveRate, materialAnchor, machineFocus, pendingHeight, errors,
+      skippedCount, firstSkippedLine, ignoredCount } = resumed)
+    absoluteWrites.splice(0, 3, ...resumed.absoluteWrites)
+    resumed.skippedCodes.forEach(code => skippedCodes.add(code))
+    resumed.knownReasons.forEach(reason => knownReasons.add(reason))
+    ignoredExamples.push(...resumed.ignoredExamples.map(example => ({ ...example })))
+    resumed.diagnostics.forEach(group => diagnostics.set(group.reason, { ...group }))
+    Object.assign(otherDiagnostics, resumed.otherDiagnostics)
+  }
+
+  function checkpoint(): LinearCheckpoint {
+    return { end: [...end], absolute, units, motion, enabled, feed, power, crystal, curved, slide, pointMode, entries,
+      refractiveRate, materialAnchor, machineFocus, pendingHeight, absoluteWrites: [...absoluteWrites], errors,
+      skippedCount, firstSkippedLine, skippedCodes: [...skippedCodes], ignoredCount,
+      ignoredExamples: ignoredExamples.map(example => ({ ...example })), knownReasons: [...knownReasons],
+      diagnostics: [...diagnostics.values()].map(group => ({ ...group })), otherDiagnostics: { ...otherDiagnostics } }
+  }
 
   function recordDiagnostic(line: number, reason: string) {
     let group = diagnostics.get(reason)
@@ -161,6 +221,9 @@ export function* parseGcodeLines(pointMode: boolean, options: { overview?: boole
   }
 
   function recordIgnored(line: number, message: string) {
+    errors++
+    if (!reporting && knownReasons.has(message)) return
+    if (knownReasons.size < 50) knownReasons.add(message)
     ignoredCount++
     if (ignoredExamples.length < 5) ignoredExamples.push({ line, message })
     recordDiagnostic(line, message)
@@ -190,37 +253,41 @@ export function* parseGcodeLines(pointMode: boolean, options: { overview?: boole
     return materialZ(machineFocus - z)
   }
 
-  for (let sourceLine = yield; sourceLine !== null; sourceLine = yield) {
-    line++
-    if (line > last) break
+  function snapshot() {
+    return { end: [...end] as XYZ, absoluteWrites: [...absoluteWrites], errors,
+      motionIndependent: passMotionIndependent,
+      modalExceptMotion: JSON.stringify([absolute, units, enabled, power, feed, crystal, curved, slide, pointMode,
+        refractiveRate, materialAnchor, machineFocus, pendingHeight]),
+      modal: JSON.stringify([absolute, units, motion, enabled, power, feed, crystal, curved, slide, pointMode,
+        refractiveRate, materialAnchor, machineFocus, pendingHeight]) }
+  }
+
+  function addBounds(from: XYZ, to: XYZ) {
+    bounds ??= { min: [...from], max: [...from] }
+    passBounds ??= { min: [...from], max: [...from] }
+    for (const box of [bounds, passBounds]) for (let axis = 0; axis < 3; axis++) {
+      box.min[axis] = Math.min(box.min[axis], from[axis], to[axis])
+      box.max[axis] = Math.max(box.max[axis], from[axis], to[axis])
+    }
+  }
+
+  function push(sourceLine: string, sourceLineNumber: number, report = true) {
+    reporting = report
+    line = sourceLineNumber
     const previous: {
       absolute: boolean
       units: number
       motion: number
       enabled: boolean
+      feed: number
       power: number
       materialAnchor: number | undefined
       machineFocus: number | undefined
       pendingHeight: number | undefined
-    } = { absolute, units, motion, enabled, power, materialAnchor, machineFocus, pendingHeight }
+    } = { absolute, units, motion, enabled, power, feed, materialAnchor, machineFocus, pendingHeight }
     try {
       const raw = sourceLine.trim()
-      if (!raw || raw === '%') continue
-      if (raw.startsWith('#')) {
-        if (/^#\s*Generated by cuteng\b/i.test(raw)) cuteng = true
-        continue
-      }
-      if (raw.startsWith(':')) continue
-      if (cuteng && /^M\s*98\s*L\s*[1-9]\d*\s*(?:;.*)?$/i.test(raw)) {
-        if (loopStart) throw new UnsupportedBlock('重复加工块缺少 M99，或包含嵌套循环。')
-        loopStart = line
-        continue
-      }
-      if (loopStart && /^M\s*99\s*(?:;.*)?$/i.test(raw)) {
-        if (line >= first) previewedLoops++
-        loopStart = 0
-        continue
-      }
+      if (!raw || raw === '%' || raw.startsWith('#') || raw.startsWith(':')) return true
       const header = raw.match(/^;gc\s*=\s*(\{.*\})$/i)
       if (header && /"process"\s*:\s*"curved"|"curveBedFromSurface"\s*:\s*true/.test(header[1])) {
         const data = JSON.parse(header[1]) as { process?: string; curveBedFromSurface?: boolean }
@@ -228,7 +295,7 @@ export function* parseGcodeLines(pointMode: boolean, options: { overview?: boole
       }
       if (header && /"process"\s*:\s*"slide"/.test(header[1])) {
         slide = (JSON.parse(header[1]) as { process?: string }).process === 'slide'
-        continue
+        return true
       }
       if (header && /"process"\s*:\s*"crystal"/.test(header[1])) {
         const data = JSON.parse(header[1]) as { refractiveRate?: number; offset?: { z?: number } }
@@ -244,7 +311,7 @@ export function* parseGcodeLines(pointMode: boolean, options: { overview?: boole
           end = [end[0], end[1], offset]
         }
         power = 1000
-        continue
+        return true
       }
       if (crystal && raw.startsWith(';')) {
         const height = raw.match(/^;\s*element\s+\d+\s+absolute-z-start\s+h=([+-]?[\d.]+)/i)
@@ -252,21 +319,31 @@ export function* parseGcodeLines(pointMode: boolean, options: { overview?: boole
           pendingHeight = Number(height[1])
           materialAnchor ??= pendingHeight
         }
-        continue
+        return true
       }
-      const { words, g, m } = readBlock(raw, pointMode)
+      // Repeated source rows still execute every modal/coordinate operation. Only
+      // their immutable lexical words are reused, avoiding per-row regex/Map churn.
+      let block = previousSource === raw && previousPointMode === pointMode ? previousBlock : undefined
+      if (!block) {
+        block = readBlock(raw, pointMode)
+        previousSource = raw.length <= 512 ? raw : undefined
+        previousBlock = previousSource === undefined ? undefined : block
+        previousPointMode = pointMode
+      }
+      const { words, g, m } = block
       if (g.length === 1 && m.length === 0) {
         const parameterCount = words.size - Number(words.has('N'))
         const slideSetup = slide && g[0] === 101 && parameterCount === 1 && (words.get('F') ?? 0) > 0
         const pointWrapper = pointMode && (g[0] === 102 || g[0] === 103) && parameterCount === 0
         if (slideSetup || pointWrapper) {
+          if (!reporting && skippedCodes.has(g[0])) return true
           if (!skippedCount) firstSkippedLine = line
           skippedCount++
           skippedCodes.add(g[0])
           recordDiagnostic(line, slideSetup
             ? 'G101 设置滑台连续进给。轨迹按程序坐标显示。'
             : 'G102 / G103 是 LDS 点加工控制指令，已从轨迹预览中跳过。')
-          continue
+          return true
         }
       }
       const groups = new Set<string>()
@@ -296,6 +373,7 @@ export function* parseGcodeLines(pointMode: boolean, options: { overview?: boole
       const spindle = m.filter(code => code >= 3 && code <= 5)
       if (spindle.length > 1) throw new UnsupportedBlock('同一行包含冲突的激光指令。')
       if (spindle.length) enabled = spindle[0] !== 5
+      if (words.has('F')) feed = words.get('F')! * units
       const s = words.get('S')
       const hasAxis = ['X', 'Y', 'Z'].some(axis => words.has(axis))
       const hasArc = ['I', 'J', 'R'].some(axis => words.has(axis))
@@ -317,7 +395,8 @@ export function* parseGcodeLines(pointMode: boolean, options: { overview?: boole
           return index === 2 ? previewZ(value) : value * units + (absolute ? 0 : end[index])
         }) as XYZ
         const points = isArc ? arcPoints(end, to, words, units, motion === 2) : [to]
-        if (!options.overview && line >= first && size + points.length > capacityLimit) {
+        if (absolute) for (const [axis, name] of ['X', 'Y', 'Z'].entries()) if (words.has(name)) absoluteWrites[axis]++
+        if (!options.overview && line >= first && line <= last && size + points.length > capacityLimit) {
           let count = 0
           let from = end
           for (const next of points) {
@@ -327,25 +406,21 @@ export function* parseGcodeLines(pointMode: boolean, options: { overview?: boole
           if (size + count > capacityLimit) {
             limitReached = true
             issue = { line, message: '路径超过当前预览的两百万段保护上限。' }
-            break
+            return false
           }
         }
         for (const next of points) {
           const step = Math.hypot(next[0] - end[0], next[1] - end[1], next[2] - end[2])
           if (!step && !isPulse) continue
           entries++
-          if (line < first) {
+          if (line < first || line > last) {
             end = next
             continue
           }
           const kind = isPulse ? pulse : changesLayer ? layerChange : motion === 0 ? rapid : enabled && power > 0 ? engraving : travel
           if (kind !== layerChange) {
             const from = isPulse ? next : end
-            bounds ??= { min: [...from], max: [...from] }
-            for (let axis = 0; axis < 3; axis++) {
-              bounds.min[axis] = Math.min(bounds.min[axis], from[axis], next[axis])
-              bounds.max[axis] = Math.max(bounds.max[axis], from[axis], next[axis])
-            }
+            addBounds(from, next)
           }
           if (options.overview) {
             if (kind === layerChange || sampledEntries++ % stride !== 0) {
@@ -358,6 +433,8 @@ export function* parseGcodeLines(pointMode: boolean, options: { overview?: boole
             let write = 0
             for (let read = 0; read < size; read += 2) {
               positions.copyWithin(write * 6, read * 6, read * 6 + 6)
+              feeds[write] = feeds[read]
+              motions[write] = motions[read]
               kinds[write] = kinds[read]
               powers[write] = powers[read]
               lines[write] = lines[read]
@@ -372,6 +449,10 @@ export function* parseGcodeLines(pointMode: boolean, options: { overview?: boole
           if (size === kinds.length) {
             const capacity = Math.min(capacityLimit, size * 2)
             const nextPositions = new Float32Array(capacity * 6)
+            const nextFeeds = new Float32Array(capacity)
+            const nextMotions = new Uint8Array(capacity)
+            nextFeeds.set(feeds); nextMotions.set(motions)
+            feeds = nextFeeds; motions = nextMotions
             const nextKinds = new Uint8Array(capacity)
             const nextPowers = new Float32Array(capacity)
             const nextLines = new Uint32Array(capacity)
@@ -391,6 +472,8 @@ export function* parseGcodeLines(pointMode: boolean, options: { overview?: boole
           length += pointMode ? 1 : step
           positions.set(end, size * 6)
           positions.set(next, size * 6 + 3)
+          feeds[size] = feed
+          motions[size] = motion
           kinds[size] = kind
           powers[size] = kind === engraving || kind === pulse ? power : 0
           lines[size] = line
@@ -399,32 +482,56 @@ export function* parseGcodeLines(pointMode: boolean, options: { overview?: boole
           end = next
         }
       }
+      // Commit this only after the whole block was accepted. An ignored G word must
+      // never make a loop appear independent of its inherited movement mode.
+      if (!passSawCoordinates && groups.has('motion')) passMotionIndependent = true
+      if (hasAxis || hasArc) passSawCoordinates = true
       if (m.includes(2)) {
-        break
+        return false
       }
     } catch (error) {
       if (!(error instanceof UnsupportedBlock || error instanceof SyntaxError)) throw error
-      ;({ absolute, units, motion, enabled, power, materialAnchor, machineFocus, pendingHeight } = previous)
+      ;({ absolute, units, motion, enabled, power, feed, materialAnchor, machineFocus, pendingHeight } = previous)
       recordIgnored(line, error instanceof SyntaxError ? '文件头格式无法识别。' : error.message)
     }
+    return true
   }
 
-  if (!issue && loopStart && line < last) recordIgnored(loopStart, '重复加工块缺少 M99。')
-  return {
+  function finish(): PathData { return {
     crystal,
     curved,
     pointMode,
     positions: positions.subarray(0, size * 6),
+    feeds: feeds.subarray(0, size),
+    motions: motions.subarray(0, size),
     kinds: kinds.subarray(0, size),
     powers: powers.subarray(0, size),
     lines: lines.subarray(0, size),
     distances: distances.subarray(0, size),
     bounds, end, issue, limitReached,
-    previewedLoops: previewedLoops + Number(Boolean(loopStart) && line >= first && line >= last),
     skipped: skippedCount ? { count: skippedCount, firstLine: firstSkippedLine, codes: [...skippedCodes] } : null,
     ignored: ignoredCount ? { count: ignoredCount, examples: ignoredExamples } : null,
     diagnostics: [...diagnostics.values(), ...(otherDiagnostics.count ? [otherDiagnostics] : [])],
+  } }
+  return { push, finish, snapshot, checkpoint, recordIgnored: (line: number, message: string) => { reporting = true; recordIgnored(line, message) },
+    mark: () => ({ index: size, distance: length }),
+    beginPass: () => { passBounds = null; passSawCoordinates = false; passMotionIndependent = false },
+    passBounds: () => passBounds,
+    translate: (offset: XYZ, repeats: number) => {
+      end = end.map((value, axis) => value + offset[axis] * repeats) as XYZ
+      if (passBounds) {
+        const min = passBounds.min.map((value, axis) => value + offset[axis] * repeats) as XYZ
+        const max = passBounds.max.map((value, axis) => value + offset[axis] * repeats) as XYZ
+        addBounds(min, max)
+      }
+    },
   }
+}
+
+export type LinearParser = ReturnType<typeof createLinearParser>
+
+export function parseGcodeLines(pointMode: boolean, options: ParseOptions = {}) {
+  return parseRepeatedLines(createLinearParser(pointMode, options), options)
 }
 
 export function parseGcode(source: string): PathData {
@@ -439,7 +546,8 @@ export function parseGcode(source: string): PathData {
   return result.value
 }
 
-export function distanceAtLine(path: PathData, line: number) {
+export function distanceAtLine(path: PathData, line: number, currentDistance = 0) {
+  if (path.runs) return sourceDistance(path, line, currentDistance)
   // Use the last segment of the line, or the last completed move for non-motion lines.
   let low = 0
   let high = path.lines.length
@@ -452,6 +560,7 @@ export function distanceAtLine(path: PathData, line: number) {
 }
 
 export function locate(path: PathData, distance: number) {
+  if (path.runs) return executionAt(path, distance)
   const total = path.distances.at(-1) ?? 0
   if (!total) return null
   const target = Math.min(total, Math.max(0, distance))

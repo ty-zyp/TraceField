@@ -1,7 +1,7 @@
 {
   "name": "lds-path-viewer",
   "productName": "TraceField",
-  "version": "0.1.2",
+  "version": "0.1.15",
   "private": true,
   "main": "out/main/index.js",
   "scripts": {
@@ -32,17 +32,33 @@
   },
   "build": {
     "appId": "local.lds.pathviewer",
+    "icon": "tracefield-logo.png",
     "directories": {
       "output": "release"
     },
     "files": [
       "out/**/*",
       "package.json",
+      "tracefield-logo.png",
       "!node_modules/**/*"
     ],
     "win": {
-      "target": "zip",
-      "signAndEditExecutable": false
+      "target": [
+        "nsis",
+        "zip"
+      ],
+      "signExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "TraceField",
+      "deleteAppDataOnUninstall": false,
+      "artifactName": "${productName}-${version}-Setup-${arch}.${ext}"
     },
     "mac": {
       "target": [

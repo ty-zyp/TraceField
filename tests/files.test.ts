@@ -4,15 +4,24 @@ import {
   isFileSizeAllowed,
   maxFileBytes,
   maxGcodeBytes,
+  maxLfBytes,
+  fileExtensions,
 } from '../src/shared/files'
 
 describe('file size limits', () => {
-  it('uses 512 MiB for 3D models and 1 GiB for G-code', () => {
+  it('accepts LF containers with a separate compressed-file limit', () => {
+    expect(maxLfBytes).toBe(512 * 1024 * 1024)
+    expect(fileExtensions).toContain('lf')
+    expect(fileSizeLimit('lf')).toBe(maxLfBytes)
+    expect(isFileSizeAllowed('lf', maxLfBytes)).toBe(true)
+    expect(isFileSizeAllowed('lf', maxLfBytes + 1)).toBe(false)
+  })
+  it('uses 512 MiB for 3D models and 2 GiB for G-code', () => {
     expect(maxFileBytes).toBe(512 * 1024 * 1024)
-    expect(maxGcodeBytes).toBe(1024 * 1024 * 1024)
+    expect(maxGcodeBytes).toBe(2 * 1024 * 1024 * 1024)
   })
 
-  it.each(['glb', 'obj', 'ply', 'pcd'])('uses the model limit for .%s files', (extension) => {
+  it.each(['glb', 'obj', '3mf', 'stl', 'ply', 'pcd'])('uses the model limit for .%s files', (extension) => {
     expect(fileSizeLimit(extension)).toBe(maxFileBytes)
   })
 

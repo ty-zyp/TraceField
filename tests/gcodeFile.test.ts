@@ -71,13 +71,29 @@ it('ends a detail before a multi-segment line that would cross the geometry cap'
   expect(next.path.end).toEqual([moves + 3, 0, 0])
 }, 30_000)
 
+it('keeps the limit error when even one source line cannot retain every loop pass', async () => {
+  // The ignored coordinate command makes each pass ineligible for state reuse.
+  // Each full circle is valid on its own, but 43 executed circles exceed the total geometry budget.
+  const file = new Blob(['M98L43\nG92X0\nG3I9000000\nM99\nG1X1'])
+  const range = { first: 3, last: 3 }
+  const result = await loadGcodeFile(file, undefined, range)
+  expect(result.loadedRange).toEqual(range)
+  expect(result.path.issue).toMatchObject({ line: 3, message: expect.stringContaining('两百万段') })
+  expect(result.path.loopLimited).toBe(true)
+  expect(result.path.limitReached).toBe(true)
+  expect(result.path.lines.length).toBeGreaterThan(1_900_000)
+  expect(result.path.lines.length).toBeLessThanOrEqual(2_000_000)
+  expect(result.rangeAdjustment).toBeUndefined()
+}, 30_000)
+
 it.skipIf(!process.env.LDS_LARGE_FILE_TEST)('reads a 1 GiB source and locates its final motion', async () => {
   const block = new Blob([(';' + 'x'.repeat(510) + '\n').repeat(2048)])
   const first = 'G91\nG1X2\n'
   const last = 'G1X3'
   const padding = ';' + 'x'.repeat(block.size - first.length - last.length - 2) + '\n'
   const file = new Blob([first, ...Array<Blob>(1023).fill(block), padding, last])
-  expect(file.size).toBe(maxGcodeBytes)
+  expect(file.size).toBe(1024 * 1024 * 1024)
+  expect(file.size).toBeLessThanOrEqual(maxGcodeBytes)
   const result = await loadGcodeFile(file)
   expect(result.overview).toBe(true)
   expect(result.path.issue).toBeNull()
